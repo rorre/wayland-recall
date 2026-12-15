@@ -1,0 +1,25 @@
+[Unit]
+Description=Recall — Wayland activity recorder (1 fps capture, dedup, VLM recall)
+Documentation=file:%h/projects/wayland-recall/README.md
+PartOf=graphical-session.target
+After=graphical-session.target
+Requisite=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/projects/wayland-recall/.venv/bin/wayland-recall daemon
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=10
+Slice=session.slice
+# A recorder must stay cheap and must never take the desktop down with it.
+Nice=5
+CPUWeight=20
+IOWeight=20
+MemoryHigh=200M
+MemoryMax=400M
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=graphical-session.target
