@@ -56,7 +56,7 @@ flowchart LR
   starts the web server if it is not running and opens
   `http://127.0.0.1:8765/` in the default browser; they also carry a
   *Pause 30 min* / *Resume* action.
-* **Web UI.** `wayland-recall serve` is a stdlib `http.server` app that exits
+* **Web UI.** `wayland-recall serve` is a Starlette app served by Uvicorn that exits
   after `server_idle_seconds` (default 900 s) without a request, so an idle
   machine runs **no** web server. The timeline browses thumbnails lazily;
   *Summarize* groups uncovered frames into activity blocks (gap split at
@@ -80,7 +80,7 @@ packages; the venv only needs to *see* them:
 
 ```bash
 uv venv --system-site-packages --python 3.15 .venv
-uv sync                       # pillow + imagehash (numpy arrives with imagehash)
+uv sync                       # Pillow, imagehash, Starlette, Uvicorn and the OpenAI SDK
 ```
 
 Or let the Makefile do it — `make help` lists every target, and nothing is
@@ -88,7 +88,7 @@ installed, enabled or started unless you ask for it:
 
 ```bash
 make dev                          # venv + dependencies, ready to run
-make check                        # byte-compile every module and smoke-test the CLI
+make check                        # byte-compile, layer-check, test and smoke-test the CLI
 make build                        # compile: wheel + sdist into dist/
 make install                      # wheel + systemd unit into PREFIX (~/.local)
 make install DESTDIR=/tmp/stage    # staged install: inspect it without touching your system
@@ -270,6 +270,6 @@ together. `scripts/check_layers.py` re-derives that from the imports and fails
 | `recording/capture.py` | GStreamer pipeline, appsink callback, watchdog |
 | `recording/power.py` | logind/screen-saver/idle signals |
 | `recording/notifications.py` | notifications with click actions |
-| `webserver/server.py` | lazy review server: routes, thumbnails, jobs, config |
+| `webserver/server.py` | Starlette/Uvicorn lazy review server: routes, thumbnails, background jobs, config |
 | `webserver/ui.py` | single-page timeline + recall edit/delete + config preview UI |
-| `webserver/summarize.py` | activity blocks, contact sheets, sample copies + OpenAI-compatible VLM client |
+| `webserver/summarize.py` | activity blocks, contact sheets, sample copies + OpenAI SDK VLM client |

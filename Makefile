@@ -51,12 +51,16 @@ sync: $(VENV)/bin/python ## Refresh dependencies and the project in the venv
 dev: sync ## venv + dependencies, ready to run
 
 .PHONY: check
-check: sync ## Byte-compile, import every module, enforce the layer arrows, smoke-test the CLI
+check: test ## Byte-compile, import every module, enforce the layer arrows, run tests, smoke-test the CLI
 	$(VENV)/bin/python -m compileall -q src
 	$(VENV)/bin/python -c "import wayland_recall, wayland_recall.cli, wayland_recall.core.db, wayland_recall.core.retention, wayland_recall.core.launch, wayland_recall.recording.daemon, wayland_recall.webserver.server; print('imports ok')"
 	$(VENV)/bin/python scripts/check_layers.py
 	$(VENV)/bin/$(APP) --help > /dev/null
 	@echo "==> check passed"
+
+.PHONY: test
+test: sync ## Run the test suite
+	$(VENV)/bin/python -m pytest -q
 
 .PHONY: selftest
 selftest: sync ## Exercise capture, dedup, lock/sleep and the watchdog (~30 s, videotestsrc)

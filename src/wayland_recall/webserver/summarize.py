@@ -13,12 +13,11 @@ import bisect
 import json
 import logging
 import math
-import urllib.error
-import urllib.request
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from openai import OpenAI, OpenAIError
 from PIL import Image, ImageDraw, ImageFont
 
 from ..core import retention
@@ -316,10 +315,10 @@ def history_text(rows) -> str:
 
 
 class VLMClient:
-    """Minimal OpenAI-compatible chat client (Ollama, llama.cpp, OpenRouter, ...)."""
+    """OpenAI-compatible chat client (Ollama, llama.cpp, OpenRouter, ...)."""
 
     def __init__(self, base_url: str, model: str, api_key: str = "", timeout: int = 180,
-                 max_tokens: int = 8192):
+                 max_tokens: int = 8192, client=None):
         self.base_url = (base_url or "").rstrip("/")
         self.model = model
         self.api_key = api_key
@@ -327,6 +326,8 @@ class VLMClient:
         # Output budget for one request. A reasoning model spends it on its trace
         # before the JSON, so it must be well above the (short) answer itself.
         self.max_tokens = max(64, int(max_tokens))
+        self._client = client
+        self._owns_client = client is None
 
     @property
     def endpoint(self) -> str:
@@ -334,46 +335,52 @@ class VLMClient:
             raise VLMError("no VLM endpoint configured (vlm_base_url)")
         return f"{self.base_url}/chat/completions"
 
-    def _headers(self) -> dict:
-        headers = {"Content-Type": "application/json"}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
-        return headers
+    def _sdk_client(self):
+        if self._client is None:
+            self.endpoint
+            self._client = OpenAI(
+                base_url=self.base_url,
+                api_key=self.api_key or "not-needed",
+                timeout=self.timeout,
+                max_retries=0,
+            )
+        return self._client
 
-    def _post(self, payload: dict) -> dict:
-        request = urllib.request.Request(
-            self.endpoint, data=json.dumps(payload).encode(), headers=self._headers()
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                body = response.read()
-        except urllib.error.HTTPError as exc:
-            detail = exc.read()[:400].decode("utf-8", "replace")
-            raise VLMError(f"{self.endpoint} answered HTTP {exc.code}: {detail}") from exc
-        except (urllib.error.URLError, OSError) as exc:
-            raise VLMError(f"cannot reach {self.endpoint}: {exc}") from exc
-        try:
-            return json.loads(body)
-        except ValueError as exc:
-            raise VLMError(f"{self.endpoint} answered with invalid JSON") from exc
+    def close(self) -> None:
+        if self._owns_client and self._client is not None:
+            self._client.close()
+            self._client = None
 
     @staticmethod
-    def _choice(reply: dict) -> tuple[dict, str]:
+    def _field(obj, name: str, default=None):
+        if isinstance(obj, dict):
+            return obj.get(name, default)
+        return getattr(obj, name, default)
+
+    @classmethod
+    def _choice(cls, reply) -> tuple[object, str]:
         """The first choice's message and its finish_reason."""
         try:
-            choice = reply["choices"][0]
-            message = choice["message"]
-        except (KeyError, IndexError, TypeError) as exc:
-            raise VLMError(f"unexpected answer shape: {str(reply)[:200]}") from exc
-        if not isinstance(message, dict):
+            choice = reply.choices[0]
+            message = choice.message
+        except (AttributeError, IndexError, TypeError) as exc:
+            try:
+                choice = reply["choices"][0]
+                message = choice["message"]
+            except (KeyError, IndexError, TypeError):
+                raise VLMError(f"unexpected answer shape: {str(reply)[:200]}") from exc
+        if not isinstance(message, dict) and not hasattr(message, "content"):
             raise VLMError(f"unexpected answer shape: {str(reply)[:200]}")
-        return message, str(choice.get("finish_reason") or "")
+        return message, str(cls._field(choice, "finish_reason", "") or "")
 
-    @staticmethod
-    def _content(message: dict, finish: str = "") -> str:
-        content = message.get("content")
+    @classmethod
+    def _content(cls, message, finish: str = "") -> str:
+        content = cls._field(message, "content")
         if isinstance(content, list):  # some providers answer with content parts
-            content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
+            content = "".join(
+                text for part in content
+                if isinstance((text := cls._field(part, "text", "")), str)
+            )
         text = "" if content is None else str(content)
         if text.strip():
             return text
@@ -418,7 +425,7 @@ class VLMClient:
                 "text": f"Sheet {index}: {sheet.label()} ({len(sheet.frames)} tiles)",
             })
             content.append({"type": "image_url", "image_url": {"url": data_uri(sheet.path)}})
-        payload = {
+        params = {
             "model": self.model,
             "temperature": 0.1,
             "max_tokens": self.max_tokens,
@@ -427,8 +434,11 @@ class VLMClient:
         if not reasoning:
             # OpenRouter-style switch: answer directly instead of spending the
             # budget on a chain of thought first. Models that do not reason ignore it.
-            payload["reasoning"] = {"enabled": False}
-        reply = self._post(payload)
+            params["extra_body"] = {"reasoning": {"enabled": False}}
+        try:
+            reply = self._sdk_client().chat.completions.create(**params)
+        except OpenAIError as exc:
+            raise VLMError(f"{self.endpoint}: {exc}") from exc
         message, finish = self._choice(reply)
         return self._parse_block(self._content(message, finish), sampled, tiles, max_samples)
 
@@ -454,6 +464,7 @@ def summarize_new(
     limit: int | None = None,
     force: bool = False,
     progress=None,
+    client: VLMClient | None = None,
 ) -> list[tuple[float, str]]:
     """Summarize uncovered frames in activity blocks. Returns [(datetime, summary)].
 
@@ -475,94 +486,100 @@ def summarize_new(
     frames = [Frame(int(r["id"]), float(r["ts"]), str(r["path"])) for r in rows]
     blocks = blocks_for_frames(frames, cfg.sheet_gap_seconds, MAX_BLOCK_SECONDS)
     tiles = max(1, int(cfg.sheet_columns)) ** 2
-    client = VLMClient(
-        cfg.vlm_base_url, cfg.vlm_model, cfg.vlm_api_key, cfg.vlm_timeout_seconds, cfg.vlm_max_tokens
-    )
-    results: list[tuple[float, str]] = []
-    total = len(blocks)
-    done = failed = 0
-    last_error = ""
-    if progress:
-        progress({
-            "stage": "blocks",
-            "done": 0,
-            "total": total,
-            "message": f"{len(frames)} frames, {total} blocks",
-        })
-    for index, block in enumerate(blocks, start=1):
-        sampled = sample_frames(block.frames, max(1, int(cfg.summary_max_frames)))
-        built = [
-            sheet
-            for sheet in (
-                build_sheet(group, sheet_path_for(group, cfg), cfg)
-                for group in chunk(sampled, tiles)
-            )
-            if sheet
-        ]
-        if not built:
-            failed += 1
-            done += 1
-            last_error = "no readable frame in the block"
-            continue
-        history_rows = store.history_before(
-            block.start_ts,
-            block.start_ts - int(cfg.history_max_age_minutes) * 60,
-            int(cfg.history_count),
+    own_client = client is None
+    if client is None:
+        client = VLMClient(
+            cfg.vlm_base_url, cfg.vlm_model, cfg.vlm_api_key, cfg.vlm_timeout_seconds, cfg.vlm_max_tokens
         )
-        history = history_text(history_rows)
+    try:
+        results: list[tuple[float, str]] = []
+        total = len(blocks)
+        done = failed = 0
+        last_error = ""
         if progress:
             progress({
-                "stage": "vlm",
-                "done": done,
+                "stage": "blocks",
+                "done": 0,
                 "total": total,
-                "message": (
-                    f"block {index}/{total}: {len(block.frames)} frames, {len(built)} sheet(s)"
-                    f" -> {client.model}"
-                ),
+                "message": f"{len(frames)} frames, {total} blocks",
             })
-        try:
-            text, evidence = client.describe_block(
-                built, history, sampled, tiles, int(cfg.samples_per_summary)
-            )
-        except VLMError as exc:
-            log.warning("block %d/%d failed: %s", index, total, exc)
-            last_error = str(exc)
-            failed += 1
-            done += 1
-            continue
-        samples = _save_samples(evidence, cfg)
-        try:
-            store.add_summary(
+        for index, block in enumerate(blocks, start=1):
+            sampled = sample_frames(block.frames, max(1, int(cfg.summary_max_frames)))
+            built = [
+                sheet
+                for sheet in (
+                    build_sheet(group, sheet_path_for(group, cfg), cfg)
+                    for group in chunk(sampled, tiles)
+                )
+                if sheet
+            ]
+            if not built:
+                failed += 1
+                done += 1
+                last_error = "no readable frame in the block"
+                continue
+            history_rows = store.history_before(
                 block.start_ts,
-                block.end_ts,
-                text,
-                client.model,
-                str(built[0].path),
-                block.frame_ids,
-                samples,
+                block.start_ts - int(cfg.history_max_age_minutes) * 60,
+                int(cfg.history_count),
             )
-        except Exception:
-            retention.unlink_files([path for path, _, _ in samples])
-            raise
-        results.append((block.start_ts, text))
-        log.info("summary %s: %s", stamp(block.start_ts), text)
-        done += 1
+            history = history_text(history_rows)
+            if progress:
+                progress({
+                    "stage": "vlm",
+                    "done": done,
+                    "total": total,
+                    "message": (
+                        f"block {index}/{total}: {len(block.frames)} frames, {len(built)} sheet(s)"
+                        f" -> {client.model}"
+                    ),
+                })
+            try:
+                text, evidence = client.describe_block(
+                    built, history, sampled, tiles, int(cfg.samples_per_summary)
+                )
+            except VLMError as exc:
+                log.warning("block %d/%d failed: %s", index, total, exc)
+                last_error = str(exc)
+                failed += 1
+                done += 1
+                continue
+            samples = _save_samples(evidence, cfg)
+            try:
+                store.add_summary(
+                    block.start_ts,
+                    block.end_ts,
+                    text,
+                    client.model,
+                    str(built[0].path),
+                    block.frame_ids,
+                    samples,
+                )
+            except Exception:
+                retention.unlink_files([path for path, _, _ in samples])
+                raise
+            results.append((block.start_ts, text))
+            log.info("summary %s: %s", stamp(block.start_ts), text)
+            done += 1
+            if progress:
+                progress({
+                    "stage": "vlm",
+                    "done": done,
+                    "total": total,
+                    "message": f"{len(results)} summaries stored"
+                    + (f", {failed} blocks failed" if failed else ""),
+                })
+        if failed and not results:
+            raise VLMError(f"no block could be summarized; last error: {last_error}")
         if progress:
             progress({
-                "stage": "vlm",
-                "done": done,
+                "stage": "done",
+                "done": total,
                 "total": total,
-                "message": f"{len(results)} summaries stored"
+                "message": f"{len(results)} summaries over {len(frames)} frames"
                 + (f", {failed} blocks failed" if failed else ""),
             })
-    if failed and not results:
-        raise VLMError(f"no block could be summarized; last error: {last_error}")
-    if progress:
-        progress({
-            "stage": "done",
-            "done": total,
-            "total": total,
-            "message": f"{len(results)} summaries over {len(frames)} frames"
-            + (f", {failed} blocks failed" if failed else ""),
-        })
-    return results
+        return results
+    finally:
+        if own_client:
+            client.close()
