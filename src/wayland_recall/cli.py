@@ -229,14 +229,16 @@ def cmd_sheets(args) -> int:
         print("nothing new to render")
         return EXIT_OK
     tiles = max(1, cfg.sheet_columns) ** 2
+    blocks = summarize.blocks_for_frames(frames, cfg.sheet_gap_seconds, summarize.MAX_BLOCK_SECONDS)
     sheets = []
-    for group in summarize.group_frames(frames, cfg.sheet_gap_seconds):
-        sheets.extend(summarize.chunk(group, tiles))
+    for block in blocks:
+        sampled = summarize.sample_frames(block.frames, max(1, int(cfg.summary_max_frames)))
+        sheets.extend(summarize.chunk(sampled, tiles))
     for group in sheets:
         sheet = summarize.build_sheet(group, summarize.sheet_path_for(group, cfg), cfg)
         if sheet:
             print(sheet.path)
-    print(f"{len(sheets)} sheets from {len(frames)} frames", file=sys.stderr)
+    print(f"{len(sheets)} sheets from {len(frames)} frames in {len(blocks)} blocks", file=sys.stderr)
     return EXIT_OK
 
 

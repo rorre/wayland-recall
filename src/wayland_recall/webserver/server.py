@@ -18,6 +18,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from ..core import retention
 from ..core.config import (
     DAEMON_RESTART,
     SERVER_RESTART,
@@ -149,6 +150,8 @@ class ReviewHandler(BaseHTTPRequestHandler):
             return self._image(params, path, thumb=True)
         if path.startswith("/api/frame/"):
             return self._image(params, path, thumb=False)
+        if path.startswith("/api/sample/"):
+            return self._sample(path)
         return self._error(404, "not found")
 
     def _route_post(self) -> None:
@@ -158,6 +161,12 @@ class ReviewHandler(BaseHTTPRequestHandler):
             return self._json(payload, status)
         if path == "/api/config":
             payload, status = self._save_config(self._body())
+            return self._json(payload, status)
+        if path.startswith("/api/summary/"):
+            payload, status = self._update_summary(path, self._body())
+            return self._json(payload, status)
+        if path == "/api/summaries/delete":
+            payload, status = self._delete_summaries(self._body())
             return self._json(payload, status)
         if path == "/api/shutdown":
             self._json({"ok": True, "message": "shutting down"})
@@ -212,7 +221,13 @@ class ReviewHandler(BaseHTTPRequestHandler):
     def _config(self) -> dict:
         """The settings the config page edits, with their types and help."""
         cfg = self.server.cfg
-        return {"ok": True, "path": str(cfg.config_path), "data_dir": str(cfg.root), "sections": cfg.schema()}
+        return {
+            "ok": True,
+            "path": str(cfg.config_path),
+            "data_dir": str(cfg.root),
+            "sections": cfg.schema(),
+            "prompt_template": summarize.PROMPT_TEMPLATE,
+        }
 
     def _save_config(self, body: dict) -> tuple[dict, int]:
         """Store a config-page save, then re-read it into the running server."""
@@ -237,13 +252,33 @@ class ReviewHandler(BaseHTTPRequestHandler):
         return {"ok": True, "changed": changed, "restart": restart, "sections": self.server.cfg.schema()}, 200
 
     def _recall(self, params: dict) -> dict:
-        """The recall: a list of [datetime, concise summary] pairs."""
+        """The recall: legacy [datetime, summary] items plus rich entries."""
         store = self.server.store
         days = float(params.get("days", 7))
         since = time.time() - days * DAY if days > 0 else None
         rows = store.recall(since=since, limit=int(params.get("limit", 500)), offset=int(params.get("offset", 0)))
+        samples = store.samples_for([int(row["id"]) for row in rows])
+        entries = []
+        for row in rows:
+            sid = int(row["id"])
+            entries.append({
+                "id": sid,
+                "start_ts": float(row["start_ts"]),
+                "end_ts": float(row["end_ts"]),
+                "summary": str(row["summary"]),
+                "model": str(row["model"]),
+                "samples": [
+                    {
+                        "id": int(sample["id"]),
+                        "ts": float(sample["ts"]),
+                        "url": f"/api/sample/{int(sample['id'])}",
+                    }
+                    for sample in samples.get(sid, [])
+                ],
+            })
         return {
             "items": [[float(row["start_ts"]), str(row["summary"])] for row in rows],
+            "entries": entries,
             "total": store.recall_count(),
             "days": days,
         }
@@ -266,6 +301,76 @@ class ReviewHandler(BaseHTTPRequestHandler):
             ],
             "days": days,
         }
+
+    def _sample(self, path: str) -> None:
+        store = self.server.store
+        try:
+            sample_id = int(path.rsplit("/", 1)[-1].split(".")[0])
+        except ValueError:
+            return self._error(400, "bad sample id")
+        row = store.sample(sample_id)
+        if row is None:
+            return self._error(404, "no such sample")
+        source = Path(row["path"] or "")
+        if not row["path"] or not source.is_file():
+            return self._error(404, "the sample file is gone")
+        try:
+            body = source.read_bytes()
+        except OSError as exc:
+            return self._error(404, f"the sample file is unreadable: {exc}")
+        return self._bytes(body, "image/webp", "public, max-age=31536000, immutable")
+
+    def _update_summary(self, path: str, body: dict) -> tuple[dict, int]:
+        store = self.server.store
+        tail = path[len("/api/summary/") :].strip("/")
+        try:
+            summary_id = int(tail)
+        except ValueError:
+            return {"error": "bad summary id"}, 400
+        text = body.get("summary")
+        if not isinstance(text, str) or not text.strip():
+            return {"error": "summary must be non-empty text"}, 400
+        text = text.strip()
+        if not store.update_summary(summary_id, text):
+            return {"error": "no such summary"}, 404
+        return {"ok": True, "id": summary_id, "summary": text}, 200
+
+    @staticmethod
+    def _ts(value) -> float | None:
+        if value is None or value == "":
+            return None
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            raise ValueError("timestamps must be numbers") from None
+
+    def _delete_summaries(self, body: dict) -> tuple[dict, int]:
+        store, cfg = self.server.store, self.server.cfg
+        rows = []
+        if "ids" in body:
+            raw_ids = body.get("ids")
+            if not isinstance(raw_ids, list):
+                return {"error": "ids must be a list"}, 400
+            rows = store.summaries_by_ids(raw_ids)
+        else:
+            try:
+                since = self._ts(body.get("since"))
+                until = self._ts(body.get("until"))
+            except ValueError as exc:
+                return {"error": str(exc)}, 400
+            if since is None and until is None:
+                return {"error": "provide ids or a since/until range"}, 400
+            rows = store.summaries_in_range(since, until)
+        count = len(rows)
+        first = min((float(row["start_ts"]) for row in rows), default=None)
+        last = max((float(row["end_ts"]) for row in rows), default=None)
+        stats = {"ok": True, "count": count, "first": first, "last": last}
+        if body.get("dry_run"):
+            return stats | {"dry_run": True}, 200
+        if not count:
+            return stats | {"deleted": 0}, 200
+        deleted = retention.delete_summaries(store, cfg, [int(row["id"]) for row in rows])
+        return stats | {"deleted": deleted}, 200
 
     def _image(self, params: dict, path: str, thumb: bool) -> None:
         cfg, store = self.server.cfg, self.server.store

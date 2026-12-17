@@ -59,10 +59,19 @@ flowchart LR
 * **Web UI.** `wayland-recall serve` is a stdlib `http.server` app that exits
   after `server_idle_seconds` (default 900 s) without a request, so an idle
   machine runs **no** web server. The timeline browses thumbnails lazily;
-  *Summarize* stitches sequential frames into timestamped contact-sheet grids
-  (3×3 tiles, each labelled `HH:MM:SS`) and batch-sends several sheets per VLM
-  request, storing one summary per sheet; the *Config* tab edits
-  `config.json` in place (see [Configuration](#configuration)).
+  *Summarize* groups uncovered frames into activity blocks (gap split at
+  `sheet_gap_seconds`, hard cap 15 min), samples up to `summary_max_frames`
+  frames uniformly, renders them as timestamped contact sheets (each tile
+  labelled `HH:MM:SS`, default 3×3 tiles of 640 px), and sends one block per VLM
+  request together with the previous summary texts as context. The prompt tells
+  the model to describe guest activity when a VM is foreground and the
+  high-level purpose when a terminal is foreground. Each summary stores up to
+  `samples_per_summary` VLM-selected sample screenshots; the Recall tab previews
+  them, supports inline text edits, and deletes single summaries, selected
+  summaries, a day, or any overlapping time range. The *Config* tab edits
+  `config.json` in place and shows a placeholder-only live preview of how the
+  model receives the prompt, history, and contact sheets (see
+  [Configuration](#configuration)).
 
 ## Install
 
@@ -158,23 +167,32 @@ form.
 | `daily_review` | `18:00` | daily notification time, empty disables it |
 | `server_port` / `server_idle_seconds` | 8765 / 900 | review server port and lazy auto-exit |
 | `vlm_base_url` / `vlm_model` / `vlm_api_key` | `http://127.0.0.1:11434/v1` / `qwen2.5vl:7b` / empty | OpenAI-compatible endpoint |
-| `vlm_batch` | 3 | contact sheets per VLM request |
 | `vlm_max_tokens` | 8192 | output budget per request — a reasoning model spends it on its trace before the JSON |
-| `sheet_columns` / `sheet_tile_width` / `sheet_gap_seconds` | 3 / 480 / 300 | contact-sheet layout and grouping |
+| `summary_max_frames` | 27 | max frames sampled per activity block (uniform across the block, first and last included) |
+| `history_count` / `history_max_age_minutes` | 5 / 60 | prior summaries sent as text context (count and maximum age) |
+| `samples_per_summary` | 3 | VLM-selected sample screenshots kept and previewed per summary |
+| `sheet_columns` / `sheet_tile_width` / `sheet_gap_seconds` | 3 / 640 / 300 | contact-sheet layout and block grouping |
 
 `capture_source: "testsrc"` swaps the portal for `videotestsrc` — useful to
 debug without a screen-share prompt (`selftest` uses it).
 
 A model that reasons before answering (DeepSeek-R, o-series, …) spends
 `vlm_max_tokens` on its trace *first*, so a short budget comes back empty. When a
-request is cut off, *Summarize* retries that batch with the trace disabled
-(`"reasoning": {"enabled": false}`, OpenRouter-style), then one sheet at a time;
-a sheet that still fails is skipped and counted, so one stubborn sheet never
-discards the rest of the recall.
+request is cut off, *Summarize* retries that block with the trace disabled
+(`"reasoning": {"enabled": false}`, OpenRouter-style); a block that still fails
+is skipped and counted so one stubborn block never discards the rest of the
+recall. `wayland-recall summarize --force` replaces existing summaries in its
+range (and their sample copies) with fresh block summaries, overwriting manual
+edits there by design; ordinary *Summarize* skips covered frames, so edits
+persist.
 
 Data lives in `$XDG_DATA_HOME/wayland-recall`: `recall.db`, `frames/YYYY/MM/DD/`,
-`sheets/`, `cache/thumbs/`, `state.json` (restore token, live state),
-`server.json`, `config.json`.
+`sheets/`, `samples/YYYY/MM/` (durable sample screenshots, outliving frame
+retention), `cache/thumbs/`, `state.json` (restore token, live state),
+`server.json`, `config.json`. Opening a writable database upgrades older schemas
+in place, keyed by `PRAGMA user_version`, after writing a
+`recall.db.bak-v<old>-<timestamp>` copy next to it; old summaries remain valid
+and visible with no sample previews.
 
 ### The Config tab
 
@@ -188,10 +206,19 @@ process starts, and any field named by a `RECALL_*` variable is marked
 "set by …" (the file would not change what runs).
 
 A save lands in `config.json`; the running web server re-reads it immediately, so
-the VLM and contact-sheet settings apply to the next *Summarize*. Settings the
-daemon reads at startup (capture, power, retention, notifications) and the port
-and idle timeout the server bound at startup need a restart —
-`systemctl --user restart wayland-recall` for the daemon — which each row says.
+the VLM, summarization and contact-sheet settings apply to the next *Summarize*.
+The same tab renders a live placeholder-only model-input preview (prompt,
+history text, sheet grid count/layout) driven by the current form values; it
+never loads real screenshots or calls the VLM. Settings the daemon reads at
+startup (capture, power, retention, notifications) and the port and idle timeout
+the server bound at startup need a restart — `systemctl --user restart
+wayland-recall` for the daemon — which each row says.
+
+The Recall tab edits summaries inline and deletes them individually, by
+checkbox selection, by day, or by a `[from, to)` range (overlapping summaries;
+presets for 15 min, 1 h, today, current filter). Deleting a summary removes its
+sample copies and leaves its frames in the timeline uncovered, so a later
+*Summarize* can regenerate it; confirmations show the match count and time span.
 
 ## Measured footprint
 
@@ -236,7 +263,7 @@ together. `scripts/check_layers.py` re-derives that from the imports and fails
 | `cli.py`, `__main__.py` | argument parsing and commands; wires the folders together |
 | `core/config.py` | settings, the config-page schema, data-directory layout, the daemon's `state.json` |
 | `core/db.py` | SQLite schema, queries and writes — SQL only, no filesystem |
-| `core/retention.py` | one cutoff; prunes old frames, contact sheets and empty directories |
+| `core/retention.py` | rolling retention, summary/sample deletion and empty-directory pruning |
 | `core/launch.py` | start the lazy review server, probe it, open the browser |
 | `recording/daemon.py` | GLib main loop, state machine, frame handler, `selftest` |
 | `recording/portal.py` | async ScreenCast negotiation, restore token |
@@ -244,5 +271,5 @@ together. `scripts/check_layers.py` re-derives that from the imports and fails
 | `recording/power.py` | logind/screen-saver/idle signals |
 | `recording/notifications.py` | notifications with click actions |
 | `webserver/server.py` | lazy review server: routes, thumbnails, jobs, config |
-| `webserver/ui.py` | single-page timeline + recall + config UI |
-| `webserver/summarize.py` | contact sheets + OpenAI-compatible VLM client |
+| `webserver/ui.py` | single-page timeline + recall edit/delete + config preview UI |
+| `webserver/summarize.py` | activity blocks, contact sheets, sample copies + OpenAI-compatible VLM client |

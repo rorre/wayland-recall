@@ -46,13 +46,47 @@ def purge(store: Store, cfg: Config, days: float) -> RetentionReport:
 
 
 def purge_all(store: Store, cfg: Config) -> RetentionReport:
-    """Delete everything: rows, frame files and contact sheets."""
+    """Delete everything: rows, frame files, contact sheets and sample copies."""
     report = RetentionReport()
     report.frames, report.freed_bytes = _unlink_frames(store, float("inf"))
     report.sheets = _unlink_sheets(cfg, float("inf"))
+    sample_paths = store.all_sample_paths()
     store.clear()
+    unlink_files(sample_paths)
+    prune_empty_dirs(cfg.samples_dir)
     prune_empty_dirs(cfg.frames_dir)
     return report
+
+
+def unlink_files(paths: list[str]) -> int:
+    """Remove files that belong to deleted summaries; missing files are fine."""
+    removed = 0
+    for raw in paths:
+        try:
+            os.unlink(raw)
+            removed += 1
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            log.warning("cannot remove %s: %s", raw, exc)
+    return removed
+
+
+def delete_summaries(store: Store, cfg: Config, summary_ids: list[int]) -> int:
+    """Delete summaries, their links and durable sample copies; frames stay."""
+    paths = store.sample_paths(summary_ids)
+    deleted = store.delete_summaries(summary_ids)
+    unlink_files(paths)
+    prune_empty_dirs(cfg.samples_dir)
+    return deleted
+
+
+def delete_summaries_in_range(
+    store: Store, cfg: Config, since: float | None, until: float | None
+) -> int:
+    """Delete every summary overlapping [since, until); frames stay uncovered."""
+    rows = store.summaries_in_range(since, until)
+    return delete_summaries(store, cfg, [int(row["id"]) for row in rows])
 
 
 def prune_empty_dirs(root: Path) -> None:
@@ -93,7 +127,7 @@ def _unlink_frames(store: Store, limit: float) -> tuple[int, int]:
 
 
 def _unlink_sheets(cfg: Config, limit: float) -> int:
-    """Contact sheets are inputs to the summarizer, not part of the recall."""
+    """Contact sheets are transient inputs; sample previews live under samples/."""
     if not cfg.sheets_dir.exists():
         return 0
     removed = 0

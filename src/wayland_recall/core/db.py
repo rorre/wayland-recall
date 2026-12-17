@@ -11,6 +11,8 @@ import threading
 import time
 from pathlib import Path
 
+SCHEMA_VERSION = 1
+
 SCHEMA = """
 PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS frames (
@@ -39,24 +41,89 @@ CREATE TABLE IF NOT EXISTS summary_frames (
     frame_id   INTEGER NOT NULL REFERENCES frames(id) ON DELETE CASCADE,
     PRIMARY KEY (summary_id, frame_id)
 );
+CREATE TABLE IF NOT EXISTS summary_samples (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    summary_id INTEGER NOT NULL REFERENCES summaries(id) ON DELETE CASCADE,
+    position   INTEGER NOT NULL DEFAULT 0,
+    path       TEXT NOT NULL,
+    frame_id   INTEGER NOT NULL DEFAULT 0,
+    ts         REAL NOT NULL DEFAULT 0,
+    created    REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_summary_samples_summary ON summary_samples(summary_id);
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 """
 
 FRAME_COLUMNS = "id, ts, path, phash, width, height, bytes"
 
 
+def _unique_ids(ids: list[int]) -> list[int]:
+    seen: set[int] = set()
+    ordered: list[int] = []
+    for raw in ids or []:
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if value not in seen:
+            seen.add(value)
+            ordered.append(value)
+    return ordered
+
+
+def _backup(conn: sqlite3.Connection, path: Path, version: int) -> Path:
+    """Copy the database before an upgrade so a failed migration is recoverable."""
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    backup = path.with_name(f"{path.name}.bak-v{version}-{stamp}")
+    suffix = 1
+    while backup.exists():
+        backup = path.with_name(f"{path.name}.bak-v{version}-{stamp}-{suffix}")
+        suffix += 1
+    dest = sqlite3.connect(backup)
+    try:
+        conn.backup(dest)
+    finally:
+        dest.close()
+    return backup
+
+
+def _migrate(conn: sqlite3.Connection, path: Path, existed: bool) -> None:
+    """Create the schema or upgrade an older database in place, idempotently."""
+    version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    if version >= SCHEMA_VERSION:
+        conn.executescript(SCHEMA)
+        conn.commit()
+        return
+    old_tables = False
+    if existed:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'"
+            " AND name IN ('frames', 'summaries')"
+        ).fetchone()
+        old_tables = bool(row and row[0])
+    if old_tables:
+        conn.commit()
+        _backup(conn, path, version)
+    conn.executescript(SCHEMA)
+    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+    conn.commit()
+
+
 def connect(path: Path, readonly: bool = False) -> sqlite3.Connection:
     """Open the recall database. WAL keeps readers and the daemon writer apart."""
+    path = Path(path)
     if readonly:
-        if not Path(path).exists():
+        if not path.exists():
             raise FileNotFoundError(path)
         conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
     else:
+        existed = path.exists() and path.stat().st_size > 0
         conn = sqlite3.connect(path, timeout=10, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA synchronous = NORMAL")
-        conn.executescript(SCHEMA)
-        conn.commit()
+        conn.execute("PRAGMA foreign_keys = ON")
+        _migrate(conn, path, existed)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -87,18 +154,30 @@ class Store:
         model: str = "",
         sheet_path: str = "",
         frame_ids: list[int] | None = None,
+        samples: list[tuple[str, int, float]] | None = None,
     ) -> int:
+        """Insert a summary, its covered frames and (optional) durable sample copies.
+
+        `samples` is a list of (path, frame_id, ts) in display order.
+        """
         with self._lock:
+            now = time.time()
             cur = self.conn.execute(
                 "INSERT INTO summaries (start_ts, end_ts, summary, model, sheet_path, created)"
                 " VALUES (?, ?, ?, ?, ?, ?)",
-                (start_ts, end_ts, summary, model, sheet_path, time.time()),
+                (start_ts, end_ts, summary, model, sheet_path, now),
             )
             sid = int(cur.lastrowid)
             if frame_ids:
                 self.conn.executemany(
                     "INSERT OR IGNORE INTO summary_frames (summary_id, frame_id) VALUES (?, ?)",
                     [(sid, fid) for fid in frame_ids],
+                )
+            if samples:
+                self.conn.executemany(
+                    "INSERT INTO summary_samples (summary_id, position, path, frame_id, ts, created)"
+                    " VALUES (?, ?, ?, ?, ?, ?)",
+                    [(sid, pos, path, fid, ts, now) for pos, (path, fid, ts) in enumerate(samples)],
                 )
             self.conn.commit()
             return sid
@@ -128,6 +207,120 @@ class Store:
             )
             self.conn.commit()
             self.conn.execute("VACUUM")
+
+    def update_summary(self, summary_id: int, text: str) -> bool:
+        with self._lock:
+            cur = self.conn.execute(
+                "UPDATE summaries SET summary = ? WHERE id = ?", (text, int(summary_id))
+            )
+            self.conn.commit()
+            return cur.rowcount > 0
+
+    def summary(self, summary_id: int) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT id, start_ts, end_ts, summary, model, sheet_path, created"
+            " FROM summaries WHERE id = ?",
+            (int(summary_id),),
+        ).fetchone()
+
+    def summaries_by_ids(self, summary_ids: list[int]) -> list[sqlite3.Row]:
+        ids = _unique_ids(summary_ids)
+        if not ids:
+            return []
+        rows: list[sqlite3.Row] = []
+        for start in range(0, len(ids), 500):
+            part = ids[start : start + 500]
+            marks = ",".join("?" for _ in part)
+            rows.extend(
+                self.conn.execute(
+                    "SELECT id, start_ts, end_ts, summary, model, sheet_path, created"
+                    f" FROM summaries WHERE id IN ({marks}) ORDER BY start_ts",
+                    part,
+                ).fetchall()
+            )
+        return rows
+
+    def summaries_in_range(
+        self, since: float | None = None, until: float | None = None
+    ) -> list[sqlite3.Row]:
+        """Summaries overlapping [since, until): start_ts < until and end_ts > since."""
+        where, args = [], []
+        if until is not None:
+            where.append("start_ts < ?")
+            args.append(float(until))
+        if since is not None:
+            where.append("end_ts > ?")
+            args.append(float(since))
+        clause = f"WHERE {' AND '.join(where)}" if where else ""
+        return self.conn.execute(
+            "SELECT id, start_ts, end_ts, summary, model, sheet_path, created"
+            f" FROM summaries {clause} ORDER BY start_ts",
+            tuple(args),
+        ).fetchall()
+
+    def delete_summaries(self, summary_ids: list[int]) -> int:
+        ids = _unique_ids(summary_ids)
+        if not ids:
+            return 0
+        with self._lock:
+            self.conn.executemany("DELETE FROM summaries WHERE id = ?", [(sid,) for sid in ids])
+            self.conn.commit()
+        return len(ids)
+
+    def sample_paths(self, summary_ids: list[int]) -> list[str]:
+        ids = _unique_ids(summary_ids)
+        if not ids:
+            return []
+        paths: list[str] = []
+        for start in range(0, len(ids), 500):
+            part = ids[start : start + 500]
+            marks = ",".join("?" for _ in part)
+            rows = self.conn.execute(
+                f"SELECT path FROM summary_samples WHERE summary_id IN ({marks})", part
+            ).fetchall()
+            paths.extend(str(row["path"]) for row in rows)
+        return paths
+
+    def samples_for(self, summary_ids: list[int]) -> dict[int, list[sqlite3.Row]]:
+        ids = _unique_ids(summary_ids)
+        result: dict[int, list[sqlite3.Row]] = {}
+        if not ids:
+            return result
+        for start in range(0, len(ids), 500):
+            part = ids[start : start + 500]
+            marks = ",".join("?" for _ in part)
+            rows = self.conn.execute(
+                "SELECT id, summary_id, position, path, frame_id, ts FROM summary_samples"
+                f" WHERE summary_id IN ({marks}) ORDER BY summary_id, position",
+                part,
+            ).fetchall()
+            for row in rows:
+                result.setdefault(int(row["summary_id"]), []).append(row)
+        return result
+
+    def sample(self, sample_id: int) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT id, summary_id, path, frame_id, ts FROM summary_samples WHERE id = ?",
+            (int(sample_id),),
+        ).fetchone()
+
+    def all_sample_paths(self) -> list[str]:
+        rows = self.conn.execute("SELECT path FROM summary_samples").fetchall()
+        return [str(row["path"]) for row in rows]
+
+    def history_before(
+        self, before_ts: float, min_start_ts: float, limit: int
+    ) -> list[sqlite3.Row]:
+        """Up to `limit` summaries ending before `before_ts`, oldest first."""
+        limit = int(limit)
+        if limit <= 0:
+            return []
+        rows = self.conn.execute(
+            "SELECT id, start_ts, end_ts, summary FROM summaries"
+            " WHERE end_ts <= ? AND start_ts >= ? ORDER BY start_ts DESC, id DESC LIMIT ?",
+            (float(before_ts), float(min_start_ts), limit),
+        ).fetchall()
+        return list(reversed(rows))
 
     def set_meta(self, key: str, value: str) -> None:
         with self._lock:

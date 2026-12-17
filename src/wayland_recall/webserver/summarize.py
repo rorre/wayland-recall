@@ -1,12 +1,15 @@
-"""Contact sheets and batch summarization through an OpenAI-compatible VLM.
+"""Contact sheets and block summarization through an OpenAI-compatible VLM.
 
-Sabotaging the "recall" structure: every summary is stored as
-(start_ts, concise description of the action), see `db.Store.add_summary`.
+The recall structure is a list of (start_ts, concise description) pairs, see
+`db.Store.add_summary`. Each summary covers one activity block: uncovered frames
+grouped by recording gaps, split at 15 minutes, sampled uniformly and rendered
+into one or more timestamped contact sheets.
 """
 
 from __future__ import annotations
 
 import base64
+import bisect
 import json
 import logging
 import math
@@ -18,23 +21,41 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
+from ..core import retention
+
 log = logging.getLogger(__name__)
 
-PROMPT = """You are reviewing automatic screenshots of a Linux desktop.
-Each image is a contact sheet: a grid of screenshots of the same screen taken \
-in chronological order (left to right, then top to bottom) at 1 frame per second \
-whenever the picture changed. Every tile is labelled with its capture time \
-(HH:MM:SS) and the sheet header shows its date and time span.
+MAX_BLOCK_SECONDS = 15 * 60
 
-For each contact sheet, say in at most 12 words what the person was doing.
-Describe activity, not the desktop chrome: name the application, the document or \
-site and the task ("writing Python tests in Konsole", "reading release notes in \
-Firefox"). Never mention that these are screenshots.
+PROMPT_TEMPLATE = """You are reviewing automatic screenshots of a Linux desktop.
+Each image is a contact sheet: a grid of screenshots of the same screen taken in \
+chronological order (left to right, then top to bottom) whenever the picture \
+changed. Every tile is labelled with its capture time (HH:MM:SS) and the sheet \
+header shows its date and time span. One request contains all sheets of one \
+activity block; the timestamps show how activity unfolded and when the person \
+was inactive or paused.
+
+Previous activity summaries, when present, are context only: they describe what \
+happened before this block. Do not repeat them.
+
+For this block, say in at most 16 words what the person was doing. Describe \
+activity, not the desktop chrome: name the application, the document or site and \
+the task ("writing Python tests in Konsole", "reading release notes in Firefox").
+- If a virtual machine window is in the foreground, describe what is happening \
+inside the guest VM; ignore the host window chrome.
+- If a terminal is in the foreground, state the purpose of what the terminal is \
+doing at a high level: the task, program or workflow being worked on. Never \
+transcribe literal commands or output.
+- If a terminal runs inside a VM, the VM rule wins.
+Never mention that these are screenshots.
 
 Answer with STRICT JSON only, no prose and no code fences:
-[{"index": 0, "summary": "..."}, {"index": 1, "summary": "..."}]
+{"summary": "...", "evidence": [[0, 0], [1, 4]]}
 
-The sheets are numbered in the order given, starting at 0."""
+`evidence` lists up to __MAX_SAMPLES__ [sheet_index, tile_index] pair(s) \
+identifying the tiles that best justify the summary. Sheet and tile indices start \
+at 0; tiles are numbered left to right, then top to bottom. Use fewer pairs if \
+fewer tiles are relevant."""
 
 
 class VLMError(Exception):
@@ -63,6 +84,24 @@ class Sheet:
         return f"{stamp(self.start_ts)} to {stamp(self.end_ts, '%H:%M:%S')}"
 
 
+@dataclass
+class Block:
+    frames: list[Frame]
+    start_ts: float
+    end_ts: float
+
+    @property
+    def frame_ids(self) -> list[int]:
+        return [f.id for f in self.frames]
+
+    def label(self) -> str:
+        return f"{stamp(self.start_ts)} to {stamp(self.end_ts, '%H:%M:%S')}"
+
+
+def prompt_for(max_samples: int) -> str:
+    return PROMPT_TEMPLATE.replace("__MAX_SAMPLES__", str(max(1, int(max_samples))))
+
+
 def stamp(ts: float, fmt: str = "%Y-%m-%d %H:%M:%S") -> str:
     return datetime.fromtimestamp(ts).strftime(fmt)
 
@@ -86,6 +125,66 @@ def group_frames(frames: list[Frame], gap_seconds: float) -> list[list[Frame]]:
     if current:
         groups.append(current)
     return groups
+
+
+def blocks_for_frames(
+    frames: list[Frame],
+    gap_seconds: float,
+    max_block_seconds: float = MAX_BLOCK_SECONDS,
+) -> list[Block]:
+    """Existing gap grouping, then split any block longer than `max_block_seconds`."""
+    blocks: list[Block] = []
+    for group in group_frames(frames, gap_seconds):
+        current: list[Frame] = []
+        for frame in group:
+            if (
+                current
+                and max_block_seconds
+                and frame.ts - current[0].ts > max_block_seconds
+            ):
+                blocks.append(Block(current, current[0].ts, current[-1].ts))
+                current = []
+            current.append(frame)
+        if current:
+            blocks.append(Block(current, current[0].ts, current[-1].ts))
+    return blocks
+
+
+def sample_frames(frames: list[Frame], limit: int) -> list[Frame]:
+    """Pick up to `limit` frames uniformly over the time span, first and last kept."""
+    limit = max(1, int(limit))
+    if len(frames) <= limit:
+        return list(frames)
+    if limit == 1:
+        return [frames[0]]
+    times = [frame.ts for frame in frames]
+    t0, t1 = times[0], times[-1]
+    chosen: set[int] = set()
+    for i in range(limit):
+        target = t0 + (t1 - t0) * i / (limit - 1)
+        pos = bisect.bisect_left(times, target)
+        candidates = [j for j in (pos - 1, pos) if 0 <= j < len(frames)]
+        best = None
+        best_dist = None
+        for j in candidates:
+            if j in chosen:
+                continue
+            dist = abs(times[j] - target)
+            if best_dist is None or dist < best_dist:
+                best, best_dist = j, dist
+        if best is not None:
+            chosen.add(best)
+    if len(chosen) < limit:
+        for i in range(limit):
+            if len(chosen) >= limit:
+                break
+            chosen.add(round(i * (len(frames) - 1) / (limit - 1)))
+    if len(chosen) < limit:
+        for i in range(len(frames)):
+            if len(chosen) >= limit:
+                break
+            chosen.add(i)
+    return [frames[i] for i in sorted(chosen)]
 
 
 def _font(size: int):
@@ -139,21 +238,81 @@ def data_uri(path: Path) -> str:
     return "data:image/jpeg;base64," + base64.b64encode(path.read_bytes()).decode("ascii")
 
 
-def extract_json_array(text: str) -> list:
+def extract_json_object(text: str) -> dict:
     text = text.strip()
     if text.startswith("```"):
-        text = text.split("```")[1] if len(text.split("```")) > 1 else text
+        parts = text.split("```")
+        text = parts[1] if len(parts) > 1 else text
         text = text.removeprefix("json").strip()
-    start, end = text.find("["), text.rfind("]")
+    start, end = text.find("{"), text.rfind("}")
     if start == -1 or end == -1 or end < start:
-        raise VLMError("the model did not answer with a JSON array")
+        raise VLMError("the model did not answer with a JSON object")
     try:
         payload = json.loads(text[start : end + 1])
     except ValueError as exc:
         raise VLMError(f"unparsable model answer: {exc}") from exc
-    if not isinstance(payload, list):
-        raise VLMError("the model answer was not a list")
+    if not isinstance(payload, dict):
+        raise VLMError("the model answer was not an object")
     return payload
+
+
+def _evidence_indices(raw, total: int, tiles: int, max_samples: int) -> list[int]:
+    if not isinstance(raw, list):
+        return []
+    picked: list[int] = []
+    seen: set[int] = set()
+    for item in raw:
+        if len(picked) >= max_samples:
+            break
+        if isinstance(item, dict):
+            sheet, tile = item.get("sheet"), item.get("tile")
+        elif isinstance(item, (list, tuple)) and len(item) >= 2:
+            sheet, tile = item[0], item[1]
+        else:
+            continue
+        if isinstance(sheet, bool) or isinstance(tile, bool):
+            continue
+        if not isinstance(sheet, int) or not isinstance(tile, int):
+            continue
+        if sheet < 0 or tile < 0:
+            continue
+        index = sheet * tiles + tile
+        if index >= total or index in seen:
+            continue
+        seen.add(index)
+        picked.append(index)
+    return picked
+
+
+def _save_samples(frames: list[Frame], cfg) -> list[tuple[str, int, float]]:
+    if not frames:
+        return []
+    base = cfg.samples_dir / datetime.fromtimestamp(frames[0].ts).strftime("%Y/%m")
+    base.mkdir(parents=True, exist_ok=True)
+    saved: list[tuple[str, int, float]] = []
+    for pos, frame in enumerate(frames):
+        name = f"{datetime.fromtimestamp(frame.ts).strftime('%Y%m%d-%H%M%S')}_{frame.id}_{pos}.webp"
+        out = base / name
+        try:
+            with Image.open(frame.path) as image:
+                image.convert("RGB").save(out, "WEBP", quality=80, method=2)
+            saved.append((str(out), frame.id, frame.ts))
+        except (OSError, ValueError) as exc:
+            log.warning("cannot save sample for frame %s: %s", frame.path, exc)
+            try:
+                out.unlink()
+            except OSError:
+                pass
+    return saved
+
+
+def history_text(rows) -> str:
+    if not rows:
+        return ""
+    lines = ["Previous activity summaries (context only; do not repeat them):"]
+    for row in rows:
+        lines.append(f"- {stamp(float(row['start_ts']))}: {row['summary']}")
+    return "\n".join(lines)
 
 
 class VLMClient:
@@ -226,32 +385,38 @@ class VLMClient:
             )
         raise VLMError(f"the model sent no text (finish_reason: {finish or 'none'}): {str(message)[:200]}")
 
-    def describe_sheets(self, sheets: list[Sheet]) -> list[str]:
-        """Summarize sheets, degrading: the batch, the batch without the model's
-        reasoning trace, then one sheet at a time (a failed sheet gives "")."""
+    def describe_block(
+        self,
+        sheets: list[Sheet],
+        history: str,
+        sampled: list[Frame],
+        tiles: int,
+        max_samples: int,
+    ) -> tuple[str, list[Frame]]:
+        """Summarize one block, retrying once with the model's reasoning disabled."""
         try:
-            return self._describe_batch(sheets)
+            return self._describe_block(sheets, history, sampled, tiles, max_samples, reasoning=True)
         except VLMError as exc:
-            log.warning("batched summary failed (%s); retrying without reasoning", exc)
-        try:
-            return self._describe_batch(sheets, reasoning=False)
-        except VLMError as exc:
-            if len(sheets) == 1:
-                raise
-            log.warning("summary without reasoning failed (%s); retrying sheets individually", exc)
-        texts = []
-        for sheet in sheets:
-            try:
-                texts.append(self._describe_batch([sheet], reasoning=False)[0])
-            except VLMError as exc:
-                log.warning("sheet %s failed (%s)", sheet.label(), exc)
-                texts.append("")
-        return texts
+            log.warning("block summary failed (%s); retrying without reasoning", exc)
+            return self._describe_block(sheets, history, sampled, tiles, max_samples, reasoning=False)
 
-    def _describe_batch(self, sheets: list[Sheet], reasoning: bool = True) -> list[str]:
-        content: list[dict] = [{"type": "text", "text": PROMPT}]
+    def _describe_block(
+        self,
+        sheets: list[Sheet],
+        history: str,
+        sampled: list[Frame],
+        tiles: int,
+        max_samples: int,
+        reasoning: bool = True,
+    ) -> tuple[str, list[Frame]]:
+        content: list[dict] = [{"type": "text", "text": prompt_for(max_samples)}]
+        if history:
+            content.append({"type": "text", "text": history})
         for index, sheet in enumerate(sheets):
-            content.append({"type": "text", "text": f"Sheet {index}: {sheet.label()}"})
+            content.append({
+                "type": "text",
+                "text": f"Sheet {index}: {sheet.label()} ({len(sheet.frames)} tiles)",
+            })
             content.append({"type": "image_url", "image_url": {"url": data_uri(sheet.path)}})
         payload = {
             "model": self.model,
@@ -265,23 +430,20 @@ class VLMClient:
             payload["reasoning"] = {"enabled": False}
         reply = self._post(payload)
         message, finish = self._choice(reply)
-        return self._parse_array(self._content(message, finish), len(sheets))
+        return self._parse_block(self._content(message, finish), sampled, tiles, max_samples)
 
-    def _parse_array(self, text: str, expected: int) -> list[str]:
-        payload = extract_json_array(text)
-        by_index = {}
-        for item in payload:
-            if not isinstance(item, dict):
-                continue
-            index = item.get("index")
-            summary = str(item.get("summary", "")).strip()
-            if isinstance(index, int) and summary:
-                by_index[index] = summary
-        if len(by_index) != expected:
-            raise VLMError(
-                f"the model answered {len(by_index)} of {expected} sheets: {text[:200]}"
-            )
-        return [by_index[i] for i in range(expected)]
+    def _parse_block(
+        self, text: str, sampled: list[Frame], tiles: int, max_samples: int
+    ) -> tuple[str, list[Frame]]:
+        payload = extract_json_object(text)
+        summary = str(payload.get("summary", "")).strip()
+        if not summary:
+            raise VLMError(f"the model answered without a summary: {text[:200]}")
+        indices = _evidence_indices(payload.get("evidence"), len(sampled), tiles, max_samples)
+        evidence = [sampled[index] for index in indices]
+        if not evidence and max_samples > 0:
+            evidence = sample_frames(sampled, max_samples)
+        return summary, evidence
 
 
 def summarize_new(
@@ -293,90 +455,114 @@ def summarize_new(
     force: bool = False,
     progress=None,
 ) -> list[tuple[float, str]]:
-    """Summarize frames no summary covers yet. Returns [(datetime, summary)].
+    """Summarize uncovered frames in activity blocks. Returns [(datetime, summary)].
 
+    With `force`, summaries overlapping [since, until) are replaced first.
     `progress(dict)` is called with {stage, done, total, message}.
     """
-    rows = (
-        store.query_frames(since, until, limit or 4000, order="ASC")
-        if force
-        else store.uncovered_frames(since, until, limit or 4000)
-    )
+    if force:
+        removed = retention.delete_summaries_in_range(store, cfg, since, until)
+        if removed:
+            log.info("force: removed %d existing summaries in the range", removed)
+        rows = store.query_frames(since, until, limit or 4000, order="ASC")
+    else:
+        rows = store.uncovered_frames(since, until, limit or 4000)
     if not rows:
         if progress:
             progress({"stage": "done", "done": 0, "total": 0, "message": "nothing new to summarize"})
         return []
 
     frames = [Frame(int(r["id"]), float(r["ts"]), str(r["path"])) for r in rows]
+    blocks = blocks_for_frames(frames, cfg.sheet_gap_seconds, MAX_BLOCK_SECONDS)
     tiles = max(1, int(cfg.sheet_columns)) ** 2
-    sheets: list[list[Frame]] = []
-    for group in group_frames(frames, cfg.sheet_gap_seconds):
-        sheets.extend(chunk(group, tiles))
-
     client = VLMClient(
         cfg.vlm_base_url, cfg.vlm_model, cfg.vlm_api_key, cfg.vlm_timeout_seconds, cfg.vlm_max_tokens
     )
     results: list[tuple[float, str]] = []
-    batches = chunk(sheets, max(1, int(cfg.vlm_batch)))
-    total = len(sheets)
+    total = len(blocks)
     done = failed = 0
     last_error = ""
     if progress:
-        progress({"stage": "sheets", "done": 0, "total": total, "message": f"{len(frames)} frames, {total} sheets"})
-    for index, batch in enumerate(batches, start=1):
-        built = [s for s in (build_sheet(f, sheet_path_for(f, cfg), cfg) for f in batch) if s]
+        progress({
+            "stage": "blocks",
+            "done": 0,
+            "total": total,
+            "message": f"{len(frames)} frames, {total} blocks",
+        })
+    for index, block in enumerate(blocks, start=1):
+        sampled = sample_frames(block.frames, max(1, int(cfg.summary_max_frames)))
+        built = [
+            sheet
+            for sheet in (
+                build_sheet(group, sheet_path_for(group, cfg), cfg)
+                for group in chunk(sampled, tiles)
+            )
+            if sheet
+        ]
         if not built:
-            done += len(batch)
+            failed += 1
+            done += 1
+            last_error = "no readable frame in the block"
             continue
-        if progress:
-            progress(
-                {
-                    "stage": "vlm",
-                    "done": done,
-                    "total": total,
-                    "message": (
-                        f"batch {index}/{len(batches)}: sheets {done + 1}-{done + len(built)}"
-                        f" of {total} -> {client.model}"
-                    ),
-                }
-            )
-        try:
-            texts = client.describe_sheets(built)
-        except VLMError as exc:
-            # One stubborn sheet must not throw away the rest of the recall.
-            log.warning("batch %d/%d failed: %s", index, len(batches), exc)
-            texts, last_error = [""] * len(built), str(exc)
-        for sheet, text in zip(built, texts):
-            if not text:
-                failed += 1
-                continue
-            store.add_summary(
-                sheet.start_ts, sheet.end_ts, text, client.model, str(sheet.path), sheet.frame_ids
-            )
-            results.append((sheet.start_ts, text))
-            log.info("summary %s: %s", stamp(sheet.start_ts), text)
-        done += len(built)
-        if progress:
-            progress(
-                {
-                    "stage": "vlm",
-                    "done": done,
-                    "total": total,
-                    "message": f"{len(results)} summaries stored" + (f", {failed} sheets failed" if failed else ""),
-                }
-            )
-    if failed and not results:
-        raise VLMError(f"no sheet could be summarized; last error: {last_error}")
-    if progress:
-        progress(
-            {
-                "stage": "done",
-                "done": total,
-                "total": total,
-                "message": f"{len(results)} summaries over {len(frames)} frames"
-                + (f", {failed} sheets failed" if failed else ""),
-            }
+        history_rows = store.history_before(
+            block.start_ts,
+            block.start_ts - int(cfg.history_max_age_minutes) * 60,
+            int(cfg.history_count),
         )
+        history = history_text(history_rows)
+        if progress:
+            progress({
+                "stage": "vlm",
+                "done": done,
+                "total": total,
+                "message": (
+                    f"block {index}/{total}: {len(block.frames)} frames, {len(built)} sheet(s)"
+                    f" -> {client.model}"
+                ),
+            })
+        try:
+            text, evidence = client.describe_block(
+                built, history, sampled, tiles, int(cfg.samples_per_summary)
+            )
+        except VLMError as exc:
+            log.warning("block %d/%d failed: %s", index, total, exc)
+            last_error = str(exc)
+            failed += 1
+            done += 1
+            continue
+        samples = _save_samples(evidence, cfg)
+        try:
+            store.add_summary(
+                block.start_ts,
+                block.end_ts,
+                text,
+                client.model,
+                str(built[0].path),
+                block.frame_ids,
+                samples,
+            )
+        except Exception:
+            retention.unlink_files([path for path, _, _ in samples])
+            raise
+        results.append((block.start_ts, text))
+        log.info("summary %s: %s", stamp(block.start_ts), text)
+        done += 1
+        if progress:
+            progress({
+                "stage": "vlm",
+                "done": done,
+                "total": total,
+                "message": f"{len(results)} summaries stored"
+                + (f", {failed} blocks failed" if failed else ""),
+            })
+    if failed and not results:
+        raise VLMError(f"no block could be summarized; last error: {last_error}")
+    if progress:
+        progress({
+            "stage": "done",
+            "done": total,
+            "total": total,
+            "message": f"{len(results)} summaries over {len(frames)} frames"
+            + (f", {failed} blocks failed" if failed else ""),
+        })
     return results
-
-

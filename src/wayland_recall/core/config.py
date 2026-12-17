@@ -42,8 +42,10 @@ SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Retention", ("retention_days", "cleanup_interval_hours")),
     ("Notifications", ("notify_on_start", "daily_review")),
     ("Web server", ("server_port", "server_idle_seconds")),
-    ("Vision model", ("vlm_base_url", "vlm_model", "vlm_api_key", "vlm_timeout_seconds", "vlm_batch",
+    ("Vision model", ("vlm_base_url", "vlm_model", "vlm_api_key", "vlm_timeout_seconds",
                       "vlm_max_tokens")),
+    ("Summarization", ("summary_max_frames", "history_count", "history_max_age_minutes",
+                       "samples_per_summary")),
     ("Contact sheets", ("sheet_columns", "sheet_tile_width", "sheet_gap_seconds", "sheet_jpeg_quality")),
 )
 
@@ -71,8 +73,11 @@ HINTS = {
     "vlm_model": "vision model served at that endpoint",
     "vlm_api_key": "bearer token for cloud endpoints; empty for a local Ollama",
     "vlm_timeout_seconds": "per-request timeout",
-    "vlm_batch": "contact sheets per VLM request",
     "vlm_max_tokens": "output budget per request; a reasoning model spends it on its trace before the JSON",
+    "summary_max_frames": "max frames sent per summary block, sampled uniformly across its time span",
+    "history_count": "previous summaries sent as text context for each block",
+    "history_max_age_minutes": "how far back prior summaries may be used as context",
+    "samples_per_summary": "sample screenshots kept and previewed per summary",
     "sheet_columns": "tiles per side; columns squared = tiles per sheet",
     "sheet_tile_width": "pixels per tile in the contact sheet",
     "sheet_gap_seconds": "a longer pause between frames starts a new sheet group",
@@ -99,8 +104,11 @@ _RANGES = {
     "server_port": (1, 65535),
     "server_idle_seconds": (30, 86400),
     "vlm_timeout_seconds": (5, 3600),
-    "vlm_batch": (1, 20),
     "vlm_max_tokens": (64, 32768),
+    "summary_max_frames": (1, 300),
+    "history_count": (0, 50),
+    "history_max_age_minutes": (1, 1440),
+    "samples_per_summary": (1, 10),
     "sheet_columns": (1, 10),
     "sheet_tile_width": (64, 4096),
     "sheet_gap_seconds": (0, 86400),
@@ -204,12 +212,17 @@ class Config:
     vlm_model: str = "qwen2.5vl:7b"
     vlm_api_key: str = ""
     vlm_timeout_seconds: int = 180
-    vlm_batch: int = 3  # contact sheets per VLM request
     vlm_max_tokens: int = 8192  # output budget per request; reasoning models burn it first
+
+    # summarization
+    summary_max_frames: int = 27  # frames sampled per block and sent to the VLM
+    history_count: int = 5  # previous summaries used as text context
+    history_max_age_minutes: int = 60  # context older than this is ignored
+    samples_per_summary: int = 3  # sample screenshots kept per summary
 
     # contact sheets
     sheet_columns: int = 3
-    sheet_tile_width: int = 480
+    sheet_tile_width: int = 640
     sheet_gap_seconds: int = 300  # a longer pause starts a new sheet group
     sheet_jpeg_quality: int = 82
 
@@ -242,6 +255,10 @@ class Config:
         return self.root / "cache"
 
     @property
+    def samples_dir(self) -> Path:
+        return self.root / "samples"
+
+    @property
     def state_path(self) -> Path:
         return self.root / "state.json"
 
@@ -254,7 +271,7 @@ class Config:
         return self.root / "daemon.lock"
 
     def ensure_dirs(self) -> None:
-        for path in (self.root, self.frames_dir, self.sheets_dir, self.cache_dir):
+        for path in (self.root, self.frames_dir, self.sheets_dir, self.cache_dir, self.samples_dir):
             path.mkdir(parents=True, exist_ok=True)
 
     # ---- load / save -----------------------------------------------------
