@@ -1,6 +1,7 @@
 """The single-page review UI (served by `wayland-recall serve`).
 
-Kept as a Python string so the package needs no data-file plumbing.
+Timeline, recall and the config editor for config.json, all in one page. Kept as
+a Python string so the package needs no data-file plumbing.
 """
 
 TITLE = "Recall"
@@ -53,6 +54,26 @@ HTML = """<!doctype html>
   ol.recall time { flex: 0 0 130px; color: var(--muted); font-variant-numeric: tabular-nums; font-size: 13px; padding-top: 2px; }
   ol.recall p { margin: 0; }
   .empty { color: var(--muted); padding: 30px 4px; }
+  .cfgpath { color: var(--muted); font-size: 12.5px; margin: 0 0 12px; }
+  fieldset.cfg { border: 1px solid var(--line); border-radius: 8px; background: var(--panel);
+                 margin: 0 0 14px; padding: 6px 12px 10px; max-width: 820px; }
+  fieldset.cfg legend { color: var(--muted); font-size: 12.5px; padding: 0 6px; }
+  .cfgrow { display: grid; grid-template-columns: 1fr auto; gap: 2px 12px; align-items: center;
+            padding: 6px 0; border-top: 1px solid var(--line); }
+  .cfgrow:first-of-type { border-top: 0; }
+  .cfgrow > label { display: grid; grid-template-columns: 210px minmax(0, 1fr); gap: 4px 12px; align-items: baseline; }
+  .cfgn { color: var(--fg); font-size: 13.5px; }
+  .cfgh { grid-column: 2; color: var(--muted); font-size: 12px; }
+  .cfg input[type=text], .cfg input[type=number], .cfg input[type=password] {
+    font: inherit; font-size: 13.5px; color: var(--fg); background: var(--bg);
+    border: 1px solid var(--line); border-radius: 7px; padding: 4px 8px; width: 100%; }
+  .cfg select { width: auto; }
+  .cfg input[disabled], .cfg select[disabled] { opacity: .55; cursor: not-allowed; }
+  .badge { font-size: 11.5px; border: 1px solid var(--line); border-radius: 999px;
+           padding: 1px 7px; color: var(--warn); white-space: nowrap; }
+  .cfgbar { display: flex; gap: 12px; align-items: center; margin: 0 0 20px; }
+  #cfgmsg { color: var(--muted); font-size: 13px; }
+  #cfgmsg.err { color: var(--err); }
   #lightbox { position: fixed; inset: 0; background: rgba(0,0,0,.86); display: flex; flex-direction: column;
               align-items: center; justify-content: center; gap: 10px; z-index: 20; padding: 20px; }
   #lightbox img { max-width: 96vw; max-height: 86vh; border-radius: 6px; }
@@ -80,15 +101,18 @@ HTML = """<!doctype html>
 <nav class="tabs">
   <button data-tab="timeline" class="on">Timeline</button>
   <button data-tab="recall">Recall</button>
+  <button data-tab="config">Config</button>
 </nav>
 <div id="job" class="job hidden"><progress id="bar" max="100" value="0"></progress><span id="jobmsg"></span></div>
 <main>
   <section id="timeline"><p class="empty">Loading frames…</p></section>
   <section id="recall" class="hidden"><p class="empty">Loading recall…</p></section>
+  <section id="config" class="hidden"><p class="empty">Loading config…</p></section>
 </main>
 <div id="lightbox" class="hidden"><img id="lightimg" alt="captured frame"><span id="lightcap"></span></div>
 <script>
 const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const days = () => Number($("days").value);
 async function api(path, options) {
   const reply = await fetch(path, options);
@@ -167,11 +191,102 @@ async function loadRecall() {
     <p>${summary.replace(/[<>&]/g, (c) => ({"<":"&lt;",">":"&gt;","&":"&amp;"}[c]))}</p></li>`).join("") + "</ol>";
 }
 
+// ---- config page --------------------------------------------------------
+function fieldInput(field) {
+  const locked = field.env || field.readonly;
+  if (field.choices.length) {
+    const options = field.choices.map((choice) =>
+      `<option ${choice === field.value ? "selected" : ""}>${esc(choice)}</option>`).join("");
+    return `<select data-name="${field.name}" ${locked ? "disabled" : ""}>${options}</select>`;
+  }
+  if (field.type === "bool")
+    return `<input type="checkbox" data-name="${field.name}" ${field.value ? "checked" : ""} ${locked ? "disabled" : ""}>`;
+  const kind = field.type === "int" ? "number" : (field.name === "vlm_api_key" ? "password" : "text");
+  return `<input type="${kind}" data-name="${field.name}" value="${esc(field.value)}" ${locked ? "disabled" : ""}>`;
+}
+
+function fieldRow(field) {
+  const why = field.env ? `set by ${field.env}` : field.readonly ? "set when the server starts" : "";
+  const note = [field.hint, why, field.default !== field.value ? `default ${field.default}` : ""]
+    .filter(Boolean).map(esc).join(" · ");
+  const badge = field.restart ? `<span class="badge">restart the ${field.restart}</span>` : "";
+  return `<div class="cfgrow"><label><span class="cfgn">${esc(field.label)}</span>`
+    + `${fieldInput(field)}<span class="cfgh">${note}</span></label>${badge}</div>`;
+}
+
+async function loadConfig() {
+  try {
+    const data = await api("/api/config");
+    $("config").innerHTML = `<p class="cfgpath">${esc(data.path)} — saved here by this page; `
+      + `the daemon and this server keep running until restarted.</p>`
+      + data.sections.map((section) =>
+          `<fieldset class="cfg"><legend>${esc(section.name)}</legend>`
+          + section.fields.map(fieldRow).join("") + "</fieldset>").join("")
+      + `<div class="cfgbar"><button id="cfgsave">Save</button><span id="cfgmsg"></span>`
+      + `<button id="cfgreset" class="ghost">Restore defaults</button></div>`;
+    $("cfgsave").onclick = () => saveConfig();
+    $("cfgreset").onclick = () => resetConfig();
+  } catch (err) {
+    $("config").innerHTML = `<p class="empty">${esc(err.message)}</p>`;
+  }
+}
+
+function formValues() {
+  const values = {};
+  for (const input of $("config").querySelectorAll("[data-name]")) {
+    if (input.disabled) continue;
+    if (input.type === "checkbox") values[input.dataset.name] = input.checked;
+    else if (input.type === "number") values[input.dataset.name] = input.value === "" ? "" : Number(input.value);
+    else values[input.dataset.name] = input.value;
+  }
+  return values;
+}
+
+async function resetConfig() {
+  const defaults = {};
+  for (const section of (await api("/api/config")).sections)
+    for (const field of section.fields)
+      if (!field.env && !field.readonly) defaults[field.name] = field.default;
+  const values = {};
+  for (const input of $("config").querySelectorAll("[data-name]"))
+    if (!input.disabled) values[input.dataset.name] = defaults[input.dataset.name];
+  await sendConfig(values, "defaults restored");
+}
+
+async function saveConfig() {
+  await sendConfig(formValues(), "saved");
+}
+
+async function sendConfig(values, ok) {
+  const box = $("cfgmsg");
+  box.classList.remove("err");
+  box.textContent = "saving…";
+  let text, failed = false;
+  try {
+    const reply = await api("/api/config", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({values}),
+    });
+    const restart = reply.restart || {daemon: [], server: []};
+    const scopes = [restart.daemon.length && "daemon", restart.server.length && "server"].filter(Boolean);
+    text = scopes.length
+      ? `${ok}; restart the ${scopes.join(" and ")} for ${restart.daemon.concat(restart.server).join(", ")}`
+      : reply.changed.length ? `${ok}: ${reply.changed.join(", ")}` : ok;
+  } catch (err) {
+    text = `not saved: ${err.message}`;
+    failed = true;
+  }
+  await loadConfig();
+  const fresh = $("cfgmsg");
+  fresh.textContent = text;
+  fresh.classList.toggle("err", failed);
+}
+
 function showTab(name) {
   for (const b of document.querySelectorAll("nav.tabs button")) b.classList.toggle("on", b.dataset.tab === name);
-  $("timeline").classList.toggle("hidden", name !== "timeline");
-  $("recall").classList.toggle("hidden", name !== "recall");
+  for (const section of ["timeline", "recall", "config"]) $(section).classList.toggle("hidden", section !== name);
   location.hash = name;
+  if (name === "config") loadConfig();
 }
 
 async function loadAll() {
@@ -224,7 +339,7 @@ $("lightbox").onclick = () => $("lightbox").classList.add("hidden");
 document.onkeydown = (event) => { if (event.key === "Escape") $("lightbox").classList.add("hidden"); };
 for (const button of document.querySelectorAll("nav.tabs button")) button.onclick = () => showTab(button.dataset.tab);
 
-showTab(location.hash.slice(1) === "recall" ? "recall" : "timeline");
+showTab(["recall", "config"].includes(location.hash.slice(1)) ? location.hash.slice(1) : "timeline");
 loadAll();
 setInterval(refreshStatus, 15000);  // also keeps the lazy server alive while the tab is open
 </script>

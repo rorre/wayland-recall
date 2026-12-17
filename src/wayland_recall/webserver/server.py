@@ -18,7 +18,15 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from ..core.config import Config, read_json, read_state, write_json
+from ..core.config import (
+    DAEMON_RESTART,
+    SERVER_RESTART,
+    Config,
+    ConfigError,
+    read_json,
+    read_state,
+    write_json,
+)
 from ..core.db import Store, connect
 from ..core.launch import find_free_port
 from . import summarize, ui
@@ -126,6 +134,8 @@ class ReviewHandler(BaseHTTPRequestHandler):
             return self._json({"ok": True, "pid": os.getpid()})
         if path == "/api/status":
             return self._json(self._status())
+        if path == "/api/config":
+            return self._json(self._config())
         if path == "/api/recall":
             return self._json(self._recall(params))
         if path == "/api/frames":
@@ -145,6 +155,9 @@ class ReviewHandler(BaseHTTPRequestHandler):
         path = self.path.partition("?")[0]
         if path == "/api/summarize":
             payload, status = self._start_job(self._body())
+            return self._json(payload, status)
+        if path == "/api/config":
+            payload, status = self._save_config(self._body())
             return self._json(payload, status)
         if path == "/api/shutdown":
             self._json({"ok": True, "message": "shutting down"})
@@ -195,6 +208,33 @@ class ReviewHandler(BaseHTTPRequestHandler):
             },
             "job": running[0] if running else None,
         }
+
+    def _config(self) -> dict:
+        """The settings the config page edits, with their types and help."""
+        cfg = self.server.cfg
+        return {"ok": True, "path": str(cfg.config_path), "data_dir": str(cfg.root), "sections": cfg.schema()}
+
+    def _save_config(self, body: dict) -> tuple[dict, int]:
+        """Store a config-page save, then re-read it into the running server."""
+        cfg = self.server.cfg
+        values = body.get("values", body)
+        if not isinstance(values, dict):
+            return {"error": "values must be an object"}, 400
+        if not values:
+            return {"ok": True, "changed": [], "restart": {"daemon": [], "server": []}, "sections": cfg.schema()}, 200
+        try:
+            changed = cfg.apply(values)
+        except ConfigError as exc:
+            return {"error": str(exc)}, 400
+        cfg.save()
+        # Re-read so the VLM and contact-sheet settings apply to later jobs; the
+        # bound port, the idle watchdog and the daemon keep what they started with.
+        self.server.cfg = Config.load(cfg.config_path)
+        restart = {
+            "daemon": [name for name in changed if name in DAEMON_RESTART],
+            "server": [name for name in changed if name in SERVER_RESTART],
+        }
+        return {"ok": True, "changed": changed, "restart": restart, "sections": self.server.cfg.schema()}, 200
 
     def _recall(self, params: dict) -> dict:
         """The recall: a list of [datetime, concise summary] pairs."""

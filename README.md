@@ -61,7 +61,8 @@ flowchart LR
   machine runs **no** web server. The timeline browses thumbnails lazily;
   *Summarize* stitches sequential frames into timestamped contact-sheet grids
   (3×3 tiles, each labelled `HH:MM:SS`) and batch-sends several sheets per VLM
-  request, storing one summary per sheet.
+  request, storing one summary per sheet; the *Config* tab edits
+  `config.json` in place (see [Configuration](#configuration)).
 
 ## Install
 
@@ -137,9 +138,11 @@ and `make purge-data` deletes those too.
 ## Configuration
 
 `~/.local/share/wayland-recall/config.json` is written on first run; every key
-below can be edited there, or overridden with `RECALL_*` environment variables
+below can be edited there, overridden with `RECALL_*` environment variables
 (`RECALL_VLM_BASE_URL`, `RECALL_VLM_MODEL`, `RECALL_VLM_API_KEY`,
-`RECALL_PORT`, `RECALL_DATA_DIR`, `RECALL_SOURCE`, `RECALL_RETENTION_DAYS`).
+`RECALL_PORT`, `RECALL_DATA_DIR`, `RECALL_SOURCE`, `RECALL_RETENTION_DAYS`), or
+changed from the **Config** tab of the review UI — the same table below, as a
+form.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -156,14 +159,39 @@ below can be edited there, or overridden with `RECALL_*` environment variables
 | `server_port` / `server_idle_seconds` | 8765 / 900 | review server port and lazy auto-exit |
 | `vlm_base_url` / `vlm_model` / `vlm_api_key` | `http://127.0.0.1:11434/v1` / `qwen2.5vl:7b` / empty | OpenAI-compatible endpoint |
 | `vlm_batch` | 3 | contact sheets per VLM request |
+| `vlm_max_tokens` | 8192 | output budget per request — a reasoning model spends it on its trace before the JSON |
 | `sheet_columns` / `sheet_tile_width` / `sheet_gap_seconds` | 3 / 480 / 300 | contact-sheet layout and grouping |
 
 `capture_source: "testsrc"` swaps the portal for `videotestsrc` — useful to
 debug without a screen-share prompt (`selftest` uses it).
 
+A model that reasons before answering (DeepSeek-R, o-series, …) spends
+`vlm_max_tokens` on its trace *first*, so a short budget comes back empty. When a
+request is cut off, *Summarize* retries that batch with the trace disabled
+(`"reasoning": {"enabled": false}`, OpenRouter-style), then one sheet at a time;
+a sheet that still fails is skipped and counted, so one stubborn sheet never
+discards the rest of the recall.
+
 Data lives in `$XDG_DATA_HOME/wayland-recall`: `recall.db`, `frames/YYYY/MM/DD/`,
 `sheets/`, `cache/thumbs/`, `state.json` (restore token, live state),
 `server.json`, `config.json`.
+
+### The Config tab
+
+`http://127.0.0.1:8765/#config` (the third tab of the review UI, `wayland-recall
+open`) renders every setting above as a form: `GET /api/config` describes the
+fields — type, value, default, help, choices and the restart each one needs —
+and `POST /api/config` validates a whole save before storing any of it, so a
+bad value never leaves a half-applied config. The page disables the rows it
+cannot change: `data_dir` is decided by `--data-dir`/`RECALL_DATA_DIR` when the
+process starts, and any field named by a `RECALL_*` variable is marked
+"set by …" (the file would not change what runs).
+
+A save lands in `config.json`; the running web server re-reads it immediately, so
+the VLM and contact-sheet settings apply to the next *Summarize*. Settings the
+daemon reads at startup (capture, power, retention, notifications) and the port
+and idle timeout the server bound at startup need a restart —
+`systemctl --user restart wayland-recall` for the daemon — which each row says.
 
 ## Measured footprint
 
@@ -206,7 +234,7 @@ together. `scripts/check_layers.py` re-derives that from the imports and fails
 | Module | Role |
 | --- | --- |
 | `cli.py`, `__main__.py` | argument parsing and commands; wires the folders together |
-| `core/config.py` | settings, data-directory layout, the daemon's `state.json` |
+| `core/config.py` | settings, the config-page schema, data-directory layout, the daemon's `state.json` |
 | `core/db.py` | SQLite schema, queries and writes — SQL only, no filesystem |
 | `core/retention.py` | one cutoff; prunes old frames, contact sheets and empty directories |
 | `core/launch.py` | start the lazy review server, probe it, open the browser |
@@ -215,6 +243,6 @@ together. `scripts/check_layers.py` re-derives that from the imports and fails
 | `recording/capture.py` | GStreamer pipeline, appsink callback, watchdog |
 | `recording/power.py` | logind/screen-saver/idle signals |
 | `recording/notifications.py` | notifications with click actions |
-| `webserver/server.py` | lazy review server: routes, thumbnails, jobs |
-| `webserver/ui.py` | single-page timeline + recall UI |
+| `webserver/server.py` | lazy review server: routes, thumbnails, jobs, config |
+| `webserver/ui.py` | single-page timeline + recall + config UI |
 | `webserver/summarize.py` | contact sheets + OpenAI-compatible VLM client |

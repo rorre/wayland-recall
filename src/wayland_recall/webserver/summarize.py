@@ -159,11 +159,15 @@ def extract_json_array(text: str) -> list:
 class VLMClient:
     """Minimal OpenAI-compatible chat client (Ollama, llama.cpp, OpenRouter, ...)."""
 
-    def __init__(self, base_url: str, model: str, api_key: str = "", timeout: int = 180):
+    def __init__(self, base_url: str, model: str, api_key: str = "", timeout: int = 180,
+                 max_tokens: int = 8192):
         self.base_url = (base_url or "").rstrip("/")
         self.model = model
         self.api_key = api_key
         self.timeout = timeout
+        # Output budget for one request. A reasoning model spends it on its trace
+        # before the JSON, so it must be well above the (short) answer itself.
+        self.max_tokens = max(64, int(max_tokens))
 
     @property
     def endpoint(self) -> str:
@@ -195,39 +199,73 @@ class VLMClient:
             raise VLMError(f"{self.endpoint} answered with invalid JSON") from exc
 
     @staticmethod
-    def _content(reply: dict) -> str:
+    def _choice(reply: dict) -> tuple[dict, str]:
+        """The first choice's message and its finish_reason."""
         try:
-            content = reply["choices"][0]["message"]["content"]
+            choice = reply["choices"][0]
+            message = choice["message"]
         except (KeyError, IndexError, TypeError) as exc:
             raise VLMError(f"unexpected answer shape: {str(reply)[:200]}") from exc
+        if not isinstance(message, dict):
+            raise VLMError(f"unexpected answer shape: {str(reply)[:200]}")
+        return message, str(choice.get("finish_reason") or "")
+
+    @staticmethod
+    def _content(message: dict, finish: str = "") -> str:
+        content = message.get("content")
         if isinstance(content, list):  # some providers answer with content parts
-            return "".join(part.get("text", "") for part in content if isinstance(part, dict))
-        return str(content)
+            content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
+        text = "" if content is None else str(content)
+        if text.strip():
+            return text
+        if finish == "length":
+            raise VLMError(
+                "the model used its whole vlm_max_tokens budget without answering"
+                " (finish_reason: length) — raise it, or pick a model that does not reason"
+                " first"
+            )
+        raise VLMError(f"the model sent no text (finish_reason: {finish or 'none'}): {str(message)[:200]}")
 
     def describe_sheets(self, sheets: list[Sheet]) -> list[str]:
-        """Summarize several sheets in one request; falls back to one-by-one."""
+        """Summarize sheets, degrading: the batch, the batch without the model's
+        reasoning trace, then one sheet at a time (a failed sheet gives "")."""
         try:
             return self._describe_batch(sheets)
         except VLMError as exc:
+            log.warning("batched summary failed (%s); retrying without reasoning", exc)
+        try:
+            return self._describe_batch(sheets, reasoning=False)
+        except VLMError as exc:
             if len(sheets) == 1:
                 raise
-            log.warning("batched summary failed (%s); retrying sheets individually", exc)
-        return [self._describe_batch([sheet])[0] for sheet in sheets]
+            log.warning("summary without reasoning failed (%s); retrying sheets individually", exc)
+        texts = []
+        for sheet in sheets:
+            try:
+                texts.append(self._describe_batch([sheet], reasoning=False)[0])
+            except VLMError as exc:
+                log.warning("sheet %s failed (%s)", sheet.label(), exc)
+                texts.append("")
+        return texts
 
-    def _describe_batch(self, sheets: list[Sheet]) -> list[str]:
+    def _describe_batch(self, sheets: list[Sheet], reasoning: bool = True) -> list[str]:
         content: list[dict] = [{"type": "text", "text": PROMPT}]
         for index, sheet in enumerate(sheets):
             content.append({"type": "text", "text": f"Sheet {index}: {sheet.label()}"})
             content.append({"type": "image_url", "image_url": {"url": data_uri(sheet.path)}})
-        reply = self._post(
-            {
-                "model": self.model,
-                "temperature": 0.1,
-                "max_tokens": 700,
-                "messages": [{"role": "user", "content": content}],
-            }
-        )
-        return self._parse_array(self._content(reply), len(sheets))
+        payload = {
+            "model": self.model,
+            "temperature": 0.1,
+            "max_tokens": self.max_tokens,
+            "messages": [{"role": "user", "content": content}],
+        }
+        if not reasoning:
+            # OpenRouter-style switch: answer directly instead of spending the
+            # budget on a chain of thought first. Models that do not reason ignore it.
+            payload["reasoning"] = {"enabled": False}
+        reply = self._post(payload)
+        message, finish = self._choice(reply)
+        return self._parse_array(self._content(message, finish), len(sheets))
 
     def _parse_array(self, text: str, expected: int) -> list[str]:
         payload = extract_json_array(text)
@@ -275,11 +313,14 @@ def summarize_new(
     for group in group_frames(frames, cfg.sheet_gap_seconds):
         sheets.extend(chunk(group, tiles))
 
-    client = VLMClient(cfg.vlm_base_url, cfg.vlm_model, cfg.vlm_api_key, cfg.vlm_timeout_seconds)
+    client = VLMClient(
+        cfg.vlm_base_url, cfg.vlm_model, cfg.vlm_api_key, cfg.vlm_timeout_seconds, cfg.vlm_max_tokens
+    )
     results: list[tuple[float, str]] = []
     batches = chunk(sheets, max(1, int(cfg.vlm_batch)))
     total = len(sheets)
-    done = 0
+    done = failed = 0
+    last_error = ""
     if progress:
         progress({"stage": "sheets", "done": 0, "total": total, "message": f"{len(frames)} frames, {total} sheets"})
     for index, batch in enumerate(batches, start=1):
@@ -299,9 +340,15 @@ def summarize_new(
                     ),
                 }
             )
-        texts = client.describe_sheets(built)
+        try:
+            texts = client.describe_sheets(built)
+        except VLMError as exc:
+            # One stubborn sheet must not throw away the rest of the recall.
+            log.warning("batch %d/%d failed: %s", index, len(batches), exc)
+            texts, last_error = [""] * len(built), str(exc)
         for sheet, text in zip(built, texts):
             if not text:
+                failed += 1
                 continue
             store.add_summary(
                 sheet.start_ts, sheet.end_ts, text, client.model, str(sheet.path), sheet.frame_ids
@@ -310,14 +357,24 @@ def summarize_new(
             log.info("summary %s: %s", stamp(sheet.start_ts), text)
         done += len(built)
         if progress:
-            progress({"stage": "vlm", "done": done, "total": total, "message": f"{len(results)} summaries stored"})
+            progress(
+                {
+                    "stage": "vlm",
+                    "done": done,
+                    "total": total,
+                    "message": f"{len(results)} summaries stored" + (f", {failed} sheets failed" if failed else ""),
+                }
+            )
+    if failed and not results:
+        raise VLMError(f"no sheet could be summarized; last error: {last_error}")
     if progress:
         progress(
             {
                 "stage": "done",
                 "done": total,
                 "total": total,
-                "message": f"{len(results)} summaries over {len(frames)} frames",
+                "message": f"{len(results)} summaries over {len(frames)} frames"
+                + (f", {failed} sheets failed" if failed else ""),
             }
         )
     return results

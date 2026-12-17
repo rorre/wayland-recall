@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import tempfile
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
@@ -23,6 +24,139 @@ _ENV = {
     "RECALL_VLM_MODEL": "vlm_model",
     "RECALL_VLM_API_KEY": "vlm_api_key",
 }
+
+_TRUE = {"1", "true", "yes", "on"}
+_FALSE = {"0", "false", "no", "off"}
+_REVIEW_TIME = re.compile(r"^(?:[01]?\d|2[0-3]):[0-5]\d$")
+
+# The config page's sections, in order. Every dataclass field must appear in
+# exactly one, unless it is in READONLY; `_check_sections` below enforces that,
+# so the page cannot silently miss a setting when a field is added.
+SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("Storage", ("data_dir",)),
+    ("Capture", ("capture_source", "capture_width", "fps", "webp_quality", "webp_method",
+                 "hash_size", "hash_threshold", "heartbeat_seconds", "watchdog_seconds",
+                 "restart_delay_seconds", "cursor_mode")),
+    ("Power and session", ("pause_on_sleep", "pause_on_lock", "pause_on_screensaver",
+                           "pause_on_idle", "idle_stop_delay_seconds", "wake_settle_seconds")),
+    ("Retention", ("retention_days", "cleanup_interval_hours")),
+    ("Notifications", ("notify_on_start", "daily_review")),
+    ("Web server", ("server_port", "server_idle_seconds")),
+    ("Vision model", ("vlm_base_url", "vlm_model", "vlm_api_key", "vlm_timeout_seconds", "vlm_batch",
+                      "vlm_max_tokens")),
+    ("Contact sheets", ("sheet_columns", "sheet_tile_width", "sheet_gap_seconds", "sheet_jpeg_quality")),
+)
+
+HINTS = {
+    "data_dir": "where frames, summaries and this file live; set with --data-dir or RECALL_DATA_DIR",
+    "capture_source": "portal (screen-share prompt) or testsrc (no prompt, for debugging)",
+    "capture_width": "videoscale target; the height follows the source aspect ratio",
+    "fps": "frames per second kept by videorate",
+    "webp_quality": "0-100",
+    "webp_method": "libwebp effort 0-6: 0 fastest, 4-6 smallest files",
+    "hash_size": "dhash bits per side (16 = 256-bit hash)",
+    "hash_threshold": "hamming distance above which a frame counts as new",
+    "heartbeat_seconds": "store an unchanged frame at least this often",
+    "watchdog_seconds": "no frame for this long restarts the stream",
+    "restart_delay_seconds": "wait between capture restart attempts",
+    "cursor_mode": "1 = hidden, 2 = embedded (anything else embeds when the portal allows)",
+    "idle_stop_delay_seconds": "keep recording this long after logind reports idle",
+    "wake_settle_seconds": "wait before renegotiating after a wake or unlock",
+    "retention_days": "frames and contact sheets older than this are deleted",
+    "cleanup_interval_hours": "how often the retention sweep runs",
+    "daily_review": "local HH:MM for the daily notification; empty disables it",
+    "server_port": "preferred review-server port, used when it is free",
+    "server_idle_seconds": "the server exits after this long without a request",
+    "vlm_base_url": "OpenAI-compatible endpoint, e.g. http://127.0.0.1:11434/v1",
+    "vlm_model": "vision model served at that endpoint",
+    "vlm_api_key": "bearer token for cloud endpoints; empty for a local Ollama",
+    "vlm_timeout_seconds": "per-request timeout",
+    "vlm_batch": "contact sheets per VLM request",
+    "vlm_max_tokens": "output budget per request; a reasoning model spends it on its trace before the JSON",
+    "sheet_columns": "tiles per side; columns squared = tiles per sheet",
+    "sheet_tile_width": "pixels per tile in the contact sheet",
+    "sheet_gap_seconds": "a longer pause between frames starts a new sheet group",
+    "sheet_jpeg_quality": "1-100",
+}
+
+CHOICES = {"capture_source": ("portal", "testsrc")}
+
+_RANGES = {
+    "capture_width": (160, 7680),
+    "fps": (1, 120),
+    "webp_quality": (0, 100),
+    "webp_method": (0, 6),
+    "hash_size": (4, 32),
+    "hash_threshold": (0, 4096),
+    "heartbeat_seconds": (0, 86400),
+    "watchdog_seconds": (5, 3600),
+    "restart_delay_seconds": (1, 3600),
+    "cursor_mode": (0, 2),
+    "idle_stop_delay_seconds": (0, 86400),
+    "wake_settle_seconds": (0, 600),
+    "retention_days": (1, 3650),
+    "cleanup_interval_hours": (1, 720),
+    "server_port": (1, 65535),
+    "server_idle_seconds": (30, 86400),
+    "vlm_timeout_seconds": (5, 3600),
+    "vlm_batch": (1, 20),
+    "vlm_max_tokens": (64, 32768),
+    "sheet_columns": (1, 10),
+    "sheet_tile_width": (64, 4096),
+    "sheet_gap_seconds": (0, 86400),
+    "sheet_jpeg_quality": (1, 100),
+}
+
+# Scope of a change: the daemon reads its settings once at startup, the running
+# web server allows a few to be re-read in place (the VLM and contact sheets).
+DAEMON_RESTART = frozenset({
+    "capture_source", "capture_width", "fps", "webp_quality", "webp_method", "hash_size",
+    "hash_threshold", "heartbeat_seconds", "watchdog_seconds", "restart_delay_seconds",
+    "cursor_mode", "pause_on_sleep", "pause_on_lock", "pause_on_screensaver", "pause_on_idle",
+    "idle_stop_delay_seconds", "wake_settle_seconds", "retention_days", "cleanup_interval_hours",
+    "notify_on_start", "daily_review",
+})
+SERVER_RESTART = frozenset({"server_port", "server_idle_seconds"})
+# Read-only on the page: the data directory decides where config.json itself is.
+READONLY = frozenset({"data_dir"})
+
+
+class ConfigError(ValueError):
+    """A config-page value that cannot be stored: wrong type, range or choice."""
+
+
+def env_overrides() -> dict[str, str]:
+    """Config fields currently forced by a RECALL_* variable: field -> variable."""
+    return {name: var for var, name in _ENV.items() if os.environ.get(var) not in (None, "")}
+
+
+def _coerce(name: str, raw, current):
+    """`raw` from the config page as the type of the field it names."""
+    if isinstance(current, bool):
+        if isinstance(raw, bool):
+            return raw
+        if isinstance(raw, str) and raw.strip().lower() in _TRUE | _FALSE:
+            return raw.strip().lower() in _TRUE
+        raise ConfigError(f"{name} must be true or false")
+    if isinstance(current, int):
+        if isinstance(raw, bool) or not isinstance(raw, (int, str)):
+            raise ConfigError(f"{name} must be a whole number")
+        try:
+            value = int(raw.strip()) if isinstance(raw, str) else raw
+        except ValueError:
+            raise ConfigError(f"{name} must be a whole number") from None
+        low, high = _RANGES.get(name, (None, None))
+        if low is not None and not low <= value <= high:
+            raise ConfigError(f"{name} must be between {low} and {high}")
+        return value
+    if not isinstance(raw, str):
+        raise ConfigError(f"{name} must be text")
+    text = raw.strip()
+    if name in CHOICES and text not in CHOICES[name]:
+        raise ConfigError(f"{name} must be one of {', '.join(CHOICES[name])}")
+    if name == "daily_review" and text and not _REVIEW_TIME.match(text):
+        raise ConfigError("daily_review must look like HH:MM, or be empty")
+    return text
 
 
 @dataclass
@@ -71,6 +205,7 @@ class Config:
     vlm_api_key: str = ""
     vlm_timeout_seconds: int = 180
     vlm_batch: int = 3  # contact sheets per VLM request
+    vlm_max_tokens: int = 8192  # output budget per request; reasoning models burn it first
 
     # contact sheets
     sheet_columns: int = 3
@@ -157,6 +292,59 @@ class Config:
     def as_dict(self) -> dict:
         return asdict(self)
 
+    # ---- config page -----------------------------------------------------
+    def schema(self) -> list[dict]:
+        """The config page's sections: every field with its type, value and help.
+
+        The values are this instance's, the defaults a fresh `Config()`'s, and
+        `env` names the RECALL_* variable that overrides a field (disabled on the
+        page, since saving the file would not change what runs).
+        """
+        base = type(self)()
+        locked = env_overrides()
+        sections = []
+        for section, names in SECTIONS:
+            entries = []
+            for name in names:
+                value = getattr(self, name)
+                entries.append({
+                    "name": name,
+                    "label": name.replace("_", " "),
+                    "type": "bool" if isinstance(value, bool) else "int" if isinstance(value, int) else "string",
+                    "value": value,
+                    "default": getattr(base, name),
+                    "hint": HINTS.get(name, ""),
+                    "choices": list(CHOICES.get(name, ())),
+                    "env": locked.get(name, ""),
+                    "readonly": name in READONLY,
+                    "restart": "daemon" if name in DAEMON_RESTART else "server" if name in SERVER_RESTART else "",
+                })
+            sections.append({"name": section, "fields": entries})
+        return sections
+
+    def apply(self, payload: dict) -> list[str]:
+        """Validate a config-page payload, set the fields, return the changed names.
+
+        Validation is all-or-nothing: nothing is set unless every value passes, so
+        a rejected save never leaves a half-applied config behind. Raises
+        `ConfigError` for an unknown, read-only, env-overridden or bad value.
+        """
+        known = {f.name for f in fields(self)}
+        unknown = sorted(set(payload) - known)
+        if unknown:
+            raise ConfigError(f"unknown setting(s): {', '.join(unknown)}")
+        locked = env_overrides()
+        for name in payload:
+            if name in READONLY:
+                raise ConfigError(f"{name} is not editable here")
+            if name in locked:
+                raise ConfigError(f"{name} is set by {locked[name]} in the environment")
+        coerced = {name: _coerce(name, raw, getattr(self, name)) for name, raw in payload.items()}
+        before = asdict(self)
+        for name, value in coerced.items():
+            setattr(self, name, value)
+        return sorted(name for name, value in asdict(self).items() if before[name] != value)
+
 
 @dataclass
 class DaemonState:
@@ -206,3 +394,14 @@ def read_state(cfg: Config) -> DaemonState:
 
 def write_state(cfg: Config, state: DaemonState) -> None:
     write_json(cfg.state_path, asdict(state))
+
+
+def _check_sections() -> None:
+    """Fail loudly if a new config field was left out of the config page."""
+    named = {name for _, names in SECTIONS for name in names}
+    missing = {f.name for f in fields(Config)} - named
+    if missing:
+        raise RuntimeError(f"SECTIONS omits config field(s): {', '.join(sorted(missing))}")
+
+
+_check_sections()
